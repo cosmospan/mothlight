@@ -1,0 +1,68 @@
+namespace core
+
+// Normal, warning and critical pressure. A zero pressure value means normal.
+@export("ml_budget")
+pub fn budget(gib: u64, pressure: u8, saver: u8) -> u64 {
+    if pressure >= 2 { return 1 }
+    if pressure == 1 || saver == 1 { return 2 }
+    if gib <= 8 { return 4 }
+    if gib <= 16 { return 6 }
+    8
+}
+
+// 0 means no eligible victim. The host snapshots native eligibility at
+// selection time and checks it again after asking WebKit about playback.
+@export("ml_victim")
+pub fn victim(visits: [u64], eligible: [u8], active: u64) -> u64 {
+    if visits.len() != eligible.len() || active >= visits.len() {
+        return 0
+    }
+    let oldest = std.u64.MAX
+    let selected: u64 = 0
+    for i in 0..visits.len() {
+        if i != active && eligible[i] == 1 && visits[i] < oldest {
+            oldest = visits[i]
+            selected = i + 1
+        }
+    }
+    selected
+}
+
+// Only a hostname enters this worker. The host uses a bounded background
+// queue. The system retains control of answers, routing and expiry.
+@export("ml_resolve")
+pub fn warm_dns(source: [u8]) -> u64 {
+    let host = std.text.from_utf8_slice(source) ?? ""
+    if !valid_host(host) { return 0 }
+    provide { std.sys.Dns.Live } {
+        let addresses = std.sys.Dns.resolve(host) ?? []
+        addresses.len()
+    }
+}
+
+@export("ml_snapshot_limit")
+pub fn snapshot_limit(requested: u64) -> u64 {
+    if requested == 0 { return 48 }
+    std.num.min(requested, 200)
+}
+
+test "pressure always cuts the live tab budget" {
+    assert budget(8, 0, 0) == 4
+    assert budget(32, 0, 0) == 8
+    assert budget(32, 0, 1) == 2
+    assert budget(16, 1, 0) == 2
+    assert budget(16, 2, 0) == 1
+}
+
+test "protect current tab, pinned work and empty slots" {
+    assert victim([1, 5, 4, 2], [1, 1, 1, 0], 0) == 3
+    assert victim([2, 3], [1, 0], 0) == 0
+    assert victim([1, 2], [1], 0) == 0
+    assert victim([], [], 0) == 0
+}
+
+test "agent response caps" {
+    assert snapshot_limit(0) == 48
+    assert snapshot_limit(500000) == 200
+    assert snapshot_limit(12) == 12
+}

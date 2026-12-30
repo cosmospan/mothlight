@@ -1,9 +1,8 @@
 import AppKit
-import Network
+
 @preconcurrency import WebKit
 
-// Keep all Blood calls on the main thread. A denied or trapped operation
-// returns zero and can never be mistaken for a usable URL or Tor port.
+// Blood returns a zero length for denied or trapped address conversions.
 @MainActor enum Engine {
     static func destination(_ text: String, submitted: Bool) -> URL? {
         guard text.utf8.count <= 8192 else { return nil }
@@ -12,126 +11,45 @@ import Network
         let n = ml_address(input, input.count, submitted ? 1 : 0, &output, output.count)
         guard n > 0, n <= output.count, blood_last_trap_code() == 0,
               let url = URL(string: String(decoding: output.prefix(Int(n)), as: UTF8.self)),
-              url.host != nil, url.user == nil, url.password == nil, url.port == nil else { return nil }
+              url.host != nil, url.user == nil, url.password == nil else { return nil }
         return url
     }
 
-    static func options() -> [String]? {
-        var buffer = [UInt8](repeating: 0, count: 2048)
-        let n = ml_tor_options(&buffer, buffer.count)
-        guard n > 0, n <= buffer.count, blood_last_trap_code() == 0 else { return nil }
-        return String(decoding: buffer.prefix(Int(n)), as: UTF8.self).components(separatedBy: "\n")
-    }
 }
 
-@MainActor final class Circuit: ObservableObject {
-    enum Phase: Equatable { case offline, starting, online, failed }
-    @Published private(set) var phase: Phase = .offline
-    @Published private(set) var percent: UInt32 = 0
-    @Published private(set) var message = ""
-    private var port: UInt32 = 0
-    private var child: Process?
-    private var pipe: Pipe?
-    private var partial = Data()
-    private var timer: Timer?
-    var onEnd: (() -> Void)?
-    var onReady: (() -> Void)?
-    private(set) var store: WKWebsiteDataStore?
-    var canBrowse: Bool { phase == .online && child?.isRunning == true && store != nil }
-
-    func start() {
-        guard phase != .online && phase != .starting else { return }
-        message = ""
-        phase = .starting
-        guard let resources = Bundle.main.resourceURL, let flags = Engine.options() else {
-            end("Missing browser components. Rebuild Mothlight.")
-            return
-        }
-        do {
-            let dir = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                   appropriateFor: nil, create: true)
-                .appendingPathComponent("Mothlight/Tor", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
-                                                     attributes: [.posixPermissions: 0o700])
-            let p = Process(), output = Pipe()
-            p.executableURL = resources.appendingPathComponent("tor/tor")
-            p.environment = ["PATH": "/usr/bin:/bin", "LANG": "C", "HOME": dir.path]
-            p.currentDirectoryURL = dir
-            p.arguments = ["-f", resources.appendingPathComponent("mothlight.conf").path,
-                           "--DataDirectory", dir.path, "--__OwningControllerProcess", String(getpid()),
-                           "--GeoIPFile", resources.appendingPathComponent("data/geoip").path,
-                           "--GeoIPv6File", resources.appendingPathComponent("data/geoip6").path] + flags
-            p.standardInput = FileHandle.nullDevice
-            p.standardOutput = output
-            p.standardError = output
-            child = p
-            pipe = output
-            output.fileHandleForReading.readabilityHandler = { [weak self, weak p] handle in
-                let bytes = handle.availableData
-                if bytes.isEmpty { handle.readabilityHandler = nil; return }
+@MainActor final class DNS: ObservableObject {
+    @Published var enabled = true
+    @Published var last = "No hints yet"
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .utility
+        return q
+    }()
+    private var recent: [String: Date] = [:]
+    private var pending: Task<Void, Never>?
+    func hover(_ url: String, inside: Bool) {
+        pending?.cancel()
+        guard enabled, inside, let host = URL(string: url)?.host else { return }
+        pending = Task {
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, enabled else { return }
+            recent = recent.filter { Date().timeIntervalSince($0.value) < 60 }
+            guard recent[host] == nil, queue.operationCount < 4 else { return }
+            recent[host] = Date()
+            queue.addOperation { [weak self] in
+                let t = ProcessInfo.processInfo.systemUptime
+                let success = DNS.resolve(host)
+                let ms = (ProcessInfo.processInfo.systemUptime - t) * 1000
                 DispatchQueue.main.async {
-                    guard let self, let p, self.child === p else { return }
-                    self.consume(bytes)
+                    self?.last = success ? String(format: "%.1f ms", ms) : "Unavailable"
                 }
-            }
-            p.terminationHandler = { [weak self] task in
-                DispatchQueue.main.async {
-                    guard let self, self.child === task else { return }
-                    self.end("Tor stopped. Check your connection and try again.")
-                }
-            }
-            try p.run()
-            timer = Timer.scheduledTimer(withTimeInterval: 150, repeats: false) { [weak self] _ in
-                Task { @MainActor in
-                    if self?.phase == .starting { self?.end("Tor took too long to connect. Please retry.") }
-                }
-            }
-        } catch { end("Could not start bundled Tor. Check app permissions.") }
-    }
-
-    private func consume(_ bytes: Data) {
-        partial.append(bytes)
-        while let i = partial.firstIndex(of: 10) {
-            let line = Array(partial[..<i])
-            partial.removeSubrange(...i)
-            guard phase == .starting else { continue }
-            let event = ml_tor_line(line, line.count)
-            if event > 1024 { port = event - 1024 }
-            if (1...101).contains(event) { percent = event - 1 }
-            if ml_ready(percent, port, child?.isRunning == true ? 1 : 0) == 1,
-               let listener = NWEndpoint.Port(rawValue: UInt16(port)) {
-                timer?.invalidate()
-                store = Self.proxiedStore(listener)
-                phase = .online
-                onReady?()
             }
         }
-        if partial.count > 65536 { end("Unexpected Tor output. Please restart.") }
     }
-
-    static func proxiedStore(_ port: NWEndpoint.Port) -> WKWebsiteDataStore {
-        let store = WKWebsiteDataStore.nonPersistent()
-        var proxy = ProxyConfiguration(socksv5Proxy: .hostPort(host: "127.0.0.1", port: port))
-        proxy.allowFailover = false
-        store.proxyConfigurations = [proxy]
-        return store
-    }
-
-    func end(_ problem: String = "") {
-        timer?.invalidate()
-        timer = nil
-        phase = problem.isEmpty ? .offline : .failed
-        onEnd?()
-        store = nil
-        let p = child
-        child = nil
-        pipe?.fileHandleForReading.readabilityHandler = nil
-        if p?.isRunning == true { p?.terminate() }
-        pipe = nil
-        partial.removeAll()
-        port = 0
-        percent = 0
-        message = problem
+    nonisolated static func resolve(_ host: String) -> Bool {
+        let b = Array(host.utf8)
+        return ml_resolve(b,b.count) > 0
     }
 }
 
@@ -145,19 +63,34 @@ import Network
     @Published var forward = false
     @Published var loading = false
     @Published var progress: Double = 0
-    weak var circuit: Circuit?
-    var completion: ((Bool) -> Void)?
+    weak var browser: Browser?
+    @Published var sleeping = false
+    @Published var pinned = false
+    @Published var lastLoad: Int?
+    private static var generation: UInt64 = 0
+    private(set) var documentID = ""
+    var visited: UInt64 = 0
+    var protected = false
+    private var post = false
+    private var history: Any?
+    private var began = 0.0
+    var eligible: Bool {
+        !pinned && !loading && !protected && !post && web?.isLoading == false &&
+            !address.isEmpty && error.isEmpty && web?.url?.scheme != nil
+    }
     private var updates: [NSKeyValueObservation] = []
 
     func go(_ text: String) {
-        guard let circuit, circuit.canBrowse, let store = circuit.store else { return }
+        guard let store = browser?.store else { return }
         guard let url = Engine.destination(text, submitted: true) else {
-            error = "Enter an HTTPS address or a valid v3 onion address."
+            error = "Use HTTPS, a local development address, or a search term."
             return
         }
         if web == nil {
             let view = Self.makeView(store)
             view.navigationDelegate = self
+            if let state = history { view.interactionState = state; history = nil }
+            sleeping = false
             view.uiDelegate = self
             web = view
             updates = [view.observe(\.estimatedProgress) { [weak self] _,_ in
@@ -170,27 +103,49 @@ import Network
         address = url.absoluteString
         title = url.host ?? "Loading"
         loading = true
-        web?.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60))
+        if web?.url == url, web?.backForwardList.currentItem != nil {
+            web?.reload()
+        } else {
+            web?.load(URLRequest(url: url, timeoutInterval: 45))
+        }
+        browser?.scheduleTrim()
     }
 
     static func makeView(_ store: WKWebsiteDataStore) -> WKWebView {
         let conf = WKWebViewConfiguration()
         conf.websiteDataStore = store
-        conf.defaultWebpagePreferences.allowsContentJavaScript = false
+        conf.defaultWebpagePreferences.allowsContentJavaScript = true
         conf.preferences.javaScriptCanOpenWindowsAutomatically = false
         conf.mediaTypesRequiringUserActionForPlayback = .all
-        let view = WKWebView(frame: .zero, configuration: conf)
+        let view = WKWebView(frame: CGRect(x: 0,y: 0,width: 1280,height: 800), configuration: conf)
         view.allowsBackForwardNavigationGestures = true
         view.allowsLinkPreview = false
         return view
     }
 
-    func clear() {
+    func releaseView() {
         updates.removeAll()
         web?.navigationDelegate = nil
         web?.uiDelegate = nil
         web?.stopLoading()
         web = nil
+    }
+
+    func sleep() {
+        guard eligible else { return }
+        history = web?.interactionState
+        releaseView()
+        sleeping = true
+    }
+
+    func clear() {
+        sleeping = false
+        protected = false
+        pinned = false
+        post = false
+        history = nil
+        lastLoad = nil
+        releaseView()
         address = ""
         title = "New tab"
         error = ""
@@ -198,6 +153,7 @@ import Network
         forward = false
         loading = false
         progress = 0
+        browser?.scheduleTrim()
     }
 
     func refresh() {
@@ -213,7 +169,11 @@ import Network
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard circuit?.canBrowse == true, let url = action.request.url,
+        if action.targetFrame?.isMainFrame == false {
+            decisionHandler(action.shouldPerformDownload ? .cancel : .allow)
+            return
+        }
+        guard let url = action.request.url,
               Engine.destination(url.absoluteString, submitted: false) != nil,
               !action.shouldPerformDownload else {
             decisionHandler(.cancel)
@@ -223,37 +183,46 @@ import Network
             }
             return
         }
+        if action.targetFrame?.isMainFrame == true { post = action.request.httpMethod != "GET" }
         if action.targetFrame == nil {
             decisionHandler(.cancel)
-            if action.request.httpMethod == "GET" { go(url.absoluteString) }
+            if action.request.httpMethod == "GET" { browser?.add(url.absoluteString) }
         } else { decisionHandler(.allow) }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        let allowed = circuit?.canBrowse == true && response.canShowMIMEType &&
+        if !response.isForMainFrame { decisionHandler(.allow); return }
+        let allowed = response.canShowMIMEType &&
             Engine.destination(response.response.url?.absoluteString ?? "", submitted: false) != nil
         if !allowed && response.isForMainFrame { error = "Unsupported page or download."; loading = false }
         decisionHandler(allowed ? .allow : .cancel)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        began = ProcessInfo.processInfo.systemUptime
         loading = true
         error = ""
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         refresh()
         loading = false
-        completion?(true)
+        if began > 0 { lastLoad = Int((ProcessInfo.processInfo.systemUptime - began)*1000) }
+        browser?.scheduleTrim()
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError problem: Error) {
         if (problem as NSError).code == NSURLErrorCancelled { loading = false; return }
         loading = false
-        error = "Page unavailable. Check the address or try again over Tor."
-        completion?(false)
+        error = "Page unavailable. Check the address or your connection."
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError problem: Error) {
         self.webView(webView, didFailProvisionalNavigation: navigation, withError: problem)
+    }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        Self.generation += 1
+        documentID = String(Self.generation, radix:36)
+        protected = false
+        refresh()
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         loading = false

@@ -3,7 +3,7 @@ namespace core
 // Only explicit top-level submissions may become searches. WebKit requests
 // always take the stricter navigation path, including links and redirects.
 priv fn valid_host(host: str) -> bool {
-    if host.len() > 253 || !host.contains(".") || host.ends_with(".local") || host.ends_with(".localhost") || host.ends_with(".internal") || host.ends_with(".home.arpa") {
+    if host.len() > 253 || !host.contains(".") || host.ends_with(".onion") || host.ends_with(".local") || host.ends_with(".localhost") || host.ends_with(".internal") || host.ends_with(".home.arpa") {
         return false
     }
     if std.text.is_ascii_digit(host.byte(host.len() - 1)) {
@@ -18,24 +18,6 @@ priv fn valid_host(host: str) -> bool {
             if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == 45) {
                 return false
             }
-        }
-    }
-    true
-}
-
-priv fn onion_address(host: str) -> bool {
-    if !host.ends_with(".onion") {
-        return false
-    }
-    let parts = host.split(".")
-    let id = parts[parts.len() - 2]
-    if id.len() != 56 {
-        return false
-    }
-    for i in 0..id.len() {
-        let c = id.byte(i)
-        if !(std.text.is_ascii_lower(c) || (c >= 50 && c <= 55)) {
-            return false
         }
     }
     true
@@ -56,14 +38,12 @@ priv fn allowed_url(raw: str) -> str {
     }
     let name: str = rest[0..end].clone()
     let host = std.text.ascii_lower_str(name)
-    if !valid_host(host) {
+    let pair = std.text.split_once(host, ":") ?? std.text.Pair { before: host.clone(), after: "" }
+    let local = pair.before == "localhost" || pair.before == "127.0.0.1"
+    if host.contains(":") && (std.num.parse_u16(pair.after) ?? 0) == 0 {
         return ""
     }
-    if host.ends_with(".onion") {
-        if !onion_address(host) || (scheme != "http" && scheme != "https") {
-            return ""
-        }
-    } else if scheme != "https" {
+    if !(local || valid_host(pair.before)) || !(scheme == "https" || (local && scheme == "http")) {
         return ""
     }
     let tail: str = rest[end..rest.len()].clone()
@@ -85,20 +65,20 @@ priv fn resolve(input: str, submitted: bool) -> str {
     if !submitted || lower.starts_with("https://") || lower.starts_with("http://") {
         return allowed_url(raw)
     }
-    if raw.contains(":") || raw.contains("@") || raw.starts_with("/") {
+    let first = lower.split("/")[0].clone()
+    if first == "localhost" || first.starts_with("localhost:") || first == "127.0.0.1" || first.starts_with("127.0.0.1:") {
+        return allowed_url("http://$raw")
+    }
+    if raw.contains("@") || raw.starts_with("/") {
         return ""
     }
-    let first = lower.split("/")[0].clone()
     if !first.contains(" ") && first.contains(".") {
-        if first.split("?")[0].split("#")[0].ends_with(".onion") {
-            return allowed_url("http://$raw")
-        }
         return allowed_url("https://$raw")
     }
-    if lower.contains(".onion") || lower == "localhost" || raw.contains("/") {
+    if lower.contains(".onion") || raw.contains("://") || raw.contains("/") || first.contains(":") {
         return ""
     }
-    let search = "https://duckduckgo.com/html/?q="
+    let search = "https://duckduckgo.com/?q="
     std.url.encode_component(mut search, raw)
     search
 }
@@ -121,19 +101,21 @@ pub fn address(source: [u8], submitted: u8, mut out: [u8]) -> u64 {
 test "address bar and navigation have separate rules" {
     assert resolve(" Example.org ", true) == "https://example.org/"
     assert resolve("example.org", false) == ""
-    assert resolve("a & b", true) == "https://duckduckgo.com/html/?q=a%20%26%20b"
+    assert resolve("a & b", true) == "https://duckduckgo.com/?q=a%20%26%20b"
     assert resolve("https://example.org/path?q=1", false) == "https://example.org/path?q=1"
 }
 
 test "reject unsafe and ambiguous destinations" {
-    for s in ["http://example.org", "file:///tmp/test", "data:text/plain,ok", "javascript:alert(1)", "https://127.0.0.1", "https://[::1]", "https://0x7f000001", "https://router.local", "https://me@example.org", "//example.org", "https://a.org:4443", "broken.onion", "a.onion secret", "localhost"] {
+    for s in ["http://example.org", "file:///tmp/test", "data:text/plain,ok", "javascript:alert(1)", "https://[::1]", "https://0x7f000001", "https://router.local", "https://me@example.org", "//example.org", "https://a.org:99999", "broken.onion", "a.onion secret", "localhost:bad"] {
         assert resolve(s, true) == ""
         assert resolve(s, false) == ""
     }
 }
 
-test "v3 onion addresses are routed to Tor unmodified" {
-    let host = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
-    assert resolve(host, true) == "http://$host/"
-    assert resolve("http://$host/", false) == "http://$host/"
+test "local development addresses and HTTPS ports" {
+    assert resolve("localhost:3000/app", true) == "http://localhost:3000/app"
+    assert resolve("http://127.0.0.1:8080/", false) == "http://127.0.0.1:8080/"
+    assert resolve("https://example.org:8443", true) == "https://example.org:8443/"
+    assert resolve("localhost.evil.org", true) == "https://localhost.evil.org/"
+    assert resolve("http://localhost.evil.org", false) == ""
 }

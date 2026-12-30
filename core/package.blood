@@ -1,5 +1,5 @@
 Package {
     name: "core"
-    version: "0.1.0"
-    ffi: Ffi { symbols: ["ml_address", "ml_tor_line", "ml_tor_options", "ml_ready"] }
+    version: "0.2.0"
+    ffi: Ffi { symbols: ["ml_address", "ml_resolve", "ml_victim", "ml_budget", "ml_snapshot_limit"] }
 }
