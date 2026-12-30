@@ -1,0 +1,139 @@
+namespace core
+
+// Only explicit top-level submissions may become searches. WebKit requests
+// always take the stricter navigation path, including links and redirects.
+priv fn valid_host(host: str) -> bool {
+    if host.len() > 253 || !host.contains(".") || host.ends_with(".local") || host.ends_with(".localhost") || host.ends_with(".internal") || host.ends_with(".home.arpa") {
+        return false
+    }
+    if std.text.is_ascii_digit(host.byte(host.len() - 1)) {
+        return false
+    }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == 45) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn onion_address(host: str) -> bool {
+    if !host.ends_with(".onion") {
+        return false
+    }
+    let parts = host.split(".")
+    let id = parts[parts.len() - 2]
+    if id.len() != 56 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(std.text.is_ascii_lower(c) || (c >= 50 && c <= 55)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn allowed_url(raw: str) -> str {
+    // Only ASCII DNS authorities. The host also runs Foundation's URL parser.
+    let split = std.text.split_once(raw, "://") catch { NotFound => return "" }
+    let scheme = std.text.ascii_lower_str(split.before)
+    let rest = split.after.clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 {
+            end = i
+            break
+        }
+    }
+    let name: str = rest[0..end].clone()
+    let host = std.text.ascii_lower_str(name)
+    if !valid_host(host) {
+        return ""
+    }
+    if host.ends_with(".onion") {
+        if !onion_address(host) || (scheme != "http" && scheme != "https") {
+            return ""
+        }
+    } else if scheme != "https" {
+        return ""
+    }
+    let tail: str = rest[end..rest.len()].clone()
+    let path = if tail.starts_with("/") { tail } else { "/$tail" }
+    "${scheme}://${host}$path"
+}
+
+priv fn resolve(input: str, submitted: bool) -> str {
+    let raw = input.trim()
+    if raw.is_empty() || raw.len() > 8192 || raw.contains("\\") {
+        return ""
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) < 32 || raw.byte(i) == 127 {
+            return ""
+        }
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    if !submitted || lower.starts_with("https://") || lower.starts_with("http://") {
+        return allowed_url(raw)
+    }
+    if raw.contains(":") || raw.contains("@") || raw.starts_with("/") {
+        return ""
+    }
+    let first = lower.split("/")[0].clone()
+    if !first.contains(" ") && first.contains(".") {
+        if first.split("?")[0].split("#")[0].ends_with(".onion") {
+            return allowed_url("http://$raw")
+        }
+        return allowed_url("https://$raw")
+    }
+    if lower.contains(".onion") || lower == "localhost" || raw.contains("/") {
+        return ""
+    }
+    let search = "https://duckduckgo.com/html/?q="
+    std.url.encode_component(mut search, raw)
+    search
+}
+
+// ABI convention: a zero-length result always denies the operation, including
+// traps and undersized output buffers. Never return a truncated destination.
+priv fn write_result(s: str, mut out: [u8]) -> u64 {
+    if s.len() > out.len() {
+        return 0
+    }
+    std.slice.copy_from(mut out, std.bytes.of_str(s))
+}
+
+@export("ml_address")
+pub fn address(source: [u8], submitted: u8, mut out: [u8]) -> u64 {
+    let input = std.text.from_utf8_slice(source) ?? ""
+    write_result(resolve(input, submitted == 1), mut out)
+}
+
+test "address bar and navigation have separate rules" {
+    assert resolve(" Example.org ", true) == "https://example.org/"
+    assert resolve("example.org", false) == ""
+    assert resolve("a & b", true) == "https://duckduckgo.com/html/?q=a%20%26%20b"
+    assert resolve("https://example.org/path?q=1", false) == "https://example.org/path?q=1"
+}
+
+test "reject unsafe and ambiguous destinations" {
+    for s in ["http://example.org", "file:///tmp/test", "data:text/plain,ok", "javascript:alert(1)", "https://127.0.0.1", "https://[::1]", "https://0x7f000001", "https://router.local", "https://me@example.org", "//example.org", "https://a.org:4443", "broken.onion", "a.onion secret", "localhost"] {
+        assert resolve(s, true) == ""
+        assert resolve(s, false) == ""
+    }
+}
+
+test "v3 onion addresses are routed to Tor unmodified" {
+    let host = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion"
+    assert resolve(host, true) == "http://$host/"
+    assert resolve("http://$host/", false) == "http://$host/"
+}
